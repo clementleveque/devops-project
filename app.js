@@ -1,5 +1,7 @@
 const express = require('express');
 const client = require('prom-client');
+const process = require('node:process');
+const { setTimeout } = require('node:timers');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
