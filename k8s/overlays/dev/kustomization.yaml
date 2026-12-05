@@ -14,3 +14,7 @@ labels:
   - pairs:
       env: dev
     includeTemplates: true
+
+images:
+  - name: ghcr.io/clementleveque/devops-project
+    newTag: "c04689170f681cda22a81482216f1a5d84f6fcff"
