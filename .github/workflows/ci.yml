@@ -58,11 +58,9 @@ jobs:
           skip-setup-trivy: true
 
       - name: Export validated image
-        if: github.ref == 'refs/heads/main'
         run: docker save myapp:${{ github.sha }} -o image.tar
 
       - name: Upload validated image
-        if: github.ref == 'refs/heads/main'
         uses: actions/upload-artifact@v4
         with:
           name: validated-image
@@ -98,3 +96,110 @@ jobs:
         run: |
           docker tag myapp:${{ github.sha }} ghcr.io/${{ github.repository }}:${{ github.sha }}
           docker push ghcr.io/${{ github.repository }}:${{ github.sha }}
+
+  deploy:
+    needs: [build-test-scan, publish]
+    if: |
+      always() &&
+      needs.build-test-scan.result == 'success' &&
+      (needs.publish.result == 'success' ||
+      (github.event_name == 'pull_request' &&
+      needs.publish.result == 'skipped'))
+
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      packages: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Create Kubernetes cluster
+        uses: helm/kind-action@v1.15.1
+        with:
+          cluster_name: final-ci
+
+      - name: Download validated image
+        if: github.event_name == 'pull_request'
+        uses: actions/download-artifact@v4
+        with:
+          name: validated-image
+
+      - name: Login to GHCR
+        if: github.ref == 'refs/heads/main'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Load application image
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            docker load -i image.tar
+            IMAGE="myapp:${GITHUB_SHA}"
+          else
+            IMAGE="ghcr.io/${GITHUB_REPOSITORY}:${GITHUB_SHA}"
+            docker pull "$IMAGE"
+          fi
+
+          kind load docker-image "$IMAGE" --name final-ci
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+
+      - name: Prepare Kubernetes environment
+        run: |
+          kubectl create namespace final-dev
+
+          PASSWORD=$(openssl rand -hex 24)
+          echo "::add-mask::$PASSWORD"
+
+          kubectl create secret generic final-db-secret \
+            --from-literal=password="$PASSWORD" \
+            -n final-dev
+
+          kubectl create configmap postgres-init \
+            --from-file=init.sql=db/init.sql \
+            -n final-dev
+
+      - name: Deploy application
+        run: |
+          kubectl kustomize k8s/final | \
+            sed "s|image: devops-final:local|image: ${IMAGE}|g" | \
+            kubectl apply -f -
+
+          kubectl rollout status deployment/postgres \
+            -n final-dev --timeout=300s
+
+          kubectl rollout status deployment/myapp \
+            -n final-dev --timeout=300s
+
+          kubectl get pods,deployments,svc,pvc -n final-dev
+          kubectl rollout history deployment/myapp -n final-dev
+
+      - name: Kubernetes smoke tests
+        run: |
+          kubectl port-forward svc/myapp 3006:80 \
+            -n final-dev > /tmp/port-forward.log 2>&1 &
+
+          sleep 5
+
+          HEALTH=$(curl -fsS --retry 10 --retry-connrefused http://localhost:3006/health)
+          echo "Health: $HEALTH"
+          test "$HEALTH" = "OK"
+
+          READY=$(curl -fsS http://localhost:3006/ready)
+          echo "Readiness: $READY"
+          test "$READY" = "READY"
+
+          curl -fsS http://localhost:3006/items | tee /tmp/items.json
+          jq -e 'length == 4' /tmp/items.json
+
+          echo "All deployment tests passed"
+
+      - name: Deployment diagnostics
+        if: failure()
+        run: |
+          kubectl get pods -n final-dev
+          kubectl get events -n final-dev
