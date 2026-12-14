@@ -1,4 +1,5 @@
-name: CI
+
+name: CI-CD
 
 on:
   push:
@@ -6,8 +7,11 @@ on:
   pull_request:
 
 jobs:
-  build-test:
+  build-test-scan:
     runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
 
     steps:
       - name: Checkout repository
@@ -24,13 +28,49 @@ jobs:
       - name: Lint
         run: npm run lint
 
-      - name: Tests
+      - name: Unit tests
         run: npm test
+
+      - name: Dependency audit
+        run: npm audit --audit-level=critical
+
+      - name: Trivy dependency scan
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln
+          format: table
+          severity: CRITICAL
+          exit-code: '1'
 
       - name: Build Docker image
         run: docker build -t myapp:${{ github.sha }} .
+
+      - name: Trivy container image scan
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: image
+          image-ref: myapp:${{ github.sha }}
+          format: table
+          severity: CRITICAL
+          exit-code: '1'
+          skip-setup-trivy: true
+
+      - name: Export validated image
+        if: github.ref == 'refs/heads/main'
+        run: docker save myapp:${{ github.sha }} -o image.tar
+
+      - name: Upload validated image
+        if: github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: validated-image
+          path: image.tar
+          retention-days: 1
+
   publish:
-    needs: build-test
+    needs: build-test-scan
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
 
@@ -39,19 +79,22 @@ jobs:
       packages: write
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - name: Download validated image
+        uses: actions/download-artifact@v4
+        with:
+          name: validated-image
 
-      - name: Login to GitHub Container Registry
+      - name: Load Docker image
+        run: docker load -i image.tar
+
+      - name: Login to GHCR
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push Docker image
-        uses: docker/build-push-action@v5
-        with:
-          context: .
-          push: true
-          tags: ghcr.io/${{ github.repository }}:${{ github.sha }}
+      - name: Tag and publish image
+        run: |
+          docker tag myapp:${{ github.sha }} ghcr.io/${{ github.repository }}:${{ github.sha }}
+          docker push ghcr.io/${{ github.repository }}:${{ github.sha }}
