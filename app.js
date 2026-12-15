@@ -2,9 +2,16 @@ const express = require('express');
 const client = require('prom-client');
 const process = require('node:process');
 const { setTimeout } = require('node:timers');
+const { Pool } = require('pg');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+
+const pool = new Pool({
+    connectionTimeoutMillis: 3000,
+    max: 5
+});
+
 
 // =============================
 // 1. PROMETHEUS METRICS
@@ -98,6 +105,28 @@ app.get('/error', (req, res) => {
     }
 
     res.status(200).send('OK');
+});
+
+app.get('/ready', async (req, res) => {
+    try {
+        await pool.query('SELECT 1');
+        res.status(200).send('READY');
+    } catch {
+        res.status(503).send('Database unavailable');
+    }
+});
+
+app.get('/items', async (req, res) => {
+    try {
+        const result = await pool.query(
+            'SELECT id, name FROM items ORDER BY id'
+        );
+        res.json(result.rows);
+    } catch {
+        res.status(503).json({
+            error: 'Database unavailable'
+        });
+    }
 });
 
 // =============================

@@ -1,37 +1,144 @@
-﻿# Runbook - HighErrorRate
+﻿
+# Operational Runbook
 
-## Alert description
-The HighErrorRate alert fires when more than 10% of HTTP requests return a 5xx status code for at least 2 minutes.
+## Environment
 
-Severity: critical
-Environment: dev
+- Kubernetes context: kind-devops-lab
+- Application namespace: final-dev
+- Monitoring namespace: monitoring
+- Application deployment: myapp
+- Database deployment: postgres
 
-## Symptoms
-- Increased HTTP 500 responses.
-- Elevated error ratio in Grafana.
-- HighErrorRate alert firing in Prometheus.
+## Monitoring access
 
-## Initial checks
-Check application health and recent logs:
+- Application: http://localhost:3006
+- Prometheus: http://localhost:9091
+- Grafana: http://localhost:3008
 
-kubectl get pods -n dev
-kubectl get deployment myapp -n dev
-kubectl logs deployment/myapp -n dev --tail=50
+Local port forwarding must be active.
 
-Check deployment history:
+## Scenario 1 — Database outage
 
-kubectl rollout history deployment/myapp -n dev
+### Symptoms
 
-## Mitigation
-If a recent deployment caused the incident, restore the previous healthy version:
+- FinalServiceUnavailable alert is firing.
+- API replicas are not ready.
+- HTTP 503 responses appear in application logs.
 
-kubectl rollout undo deployment/myapp -n dev
-kubectl rollout status deployment/myapp -n dev
+### Diagnosis
 
-Verify that the error ratio decreases in Grafana and that the alert returns to normal.
+```bash
+kubectl --context kind-devops-lab get pods -n final-dev
+kubectl --context kind-devops-lab get deployments -n final-dev
+kubectl --context kind-devops-lab get pvc -n final-dev
+```
 
-## Escalation
-If the rollback does not resolve the incident, escalate to the application or infrastructure team.
+Check PostgreSQL logs if its pod exists:
 
-## Post-incident review
-Record the incident timeline, impact, root cause, contributing factors and preventive actions in a blameless postmortem.
+```bash
+kubectl --context kind-devops-lab logs deployment/postgres -n final-dev --tail=50
+```
+
+Query Loki:
+
+```logql
+{namespace="final-dev", app="myapp"}
+| json
+| status = 503
+| __error__=""
+```
+
+### Recovery
+
+If PostgreSQL was scaled down unintentionally:
+
+```bash
+kubectl --context kind-devops-lab scale deployment/postgres --replicas=1 -n final-dev
+kubectl --context kind-devops-lab rollout status deployment/postgres -n final-dev --timeout=180s
+kubectl --context kind-devops-lab rollout status deployment/myapp -n final-dev --timeout=180s
+```
+
+Do not delete the PostgreSQL PVC.
+
+### Verification
+
+```bash
+curl http://localhost:3006/health
+curl http://localhost:3006/ready
+curl http://localhost:3006/items
+```
+
+Confirm that both API replicas are ready and
+FinalServiceUnavailable returns to INACTIVE.
+
+## Scenario 2 — High error rate or latency
+
+### Symptoms
+
+- FinalHighErrorRate is firing.
+- FinalHighLatency is firing.
+- Grafana shows increased errors or response times.
+
+### Diagnosis
+
+Inspect the Golden Signals dashboard:
+
+- Request rate.
+- HTTP error rate.
+- P95 latency.
+- CPU usage relative to limits.
+
+Identify failing requests in Loki:
+
+```logql
+{namespace="final-dev", app="myapp"}
+| json
+| status >= 500
+| __error__=""
+```
+
+Inspect slow requests:
+
+```logql
+{namespace="final-dev", app="myapp"}
+| json
+| duration_ms > 500
+| __error__=""
+```
+
+Check the deployment history:
+
+```bash
+kubectl --context kind-devops-lab rollout history deployment/myapp -n final-dev
+```
+
+### Mitigation
+
+- Stop synthetic fault-injection traffic if active.
+- Identify the affected endpoint.
+- Check database connectivity and resource usage.
+- If a recent release is confirmed as the cause,
+  consider rolling back to a known healthy revision.
+
+```bash
+kubectl --context kind-devops-lab rollout undo deployment/myapp -n final-dev
+kubectl --context kind-devops-lab rollout status deployment/myapp -n final-dev
+```
+
+Only perform a rollback when a known healthy
+previous revision exists.
+
+### Verification
+
+- Confirm successful API responses.
+- Confirm error rate and latency return below
+  their alert thresholds under normal traffic.
+- Confirm alerts return to INACTIVE.
+
+## Incident closure
+
+- Record injection, detection and recovery timestamps.
+- Document impact and root cause.
+- Update the incident timeline and postmortem.
+- Assign corrective actions and deadlines.
+- Preserve relevant monitoring evidence.

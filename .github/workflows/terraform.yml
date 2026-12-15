@@ -1,17 +1,23 @@
+
 name: Terraform CI
 
 on:
   pull_request:
     paths:
-      - "infra/**"
+      - "infra/final/**"
+      - "k8s/final/**"
+      - "db/**"
+      - "app.js"
+      - "package*.json"
+      - "Dockerfile"
       - ".github/workflows/terraform.yml"
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  validate-plan:
-    name: Terraform Validate and Plan
+  ephemeral-environment:
     runs-on: ubuntu-latest
 
     steps:
@@ -22,57 +28,118 @@ jobs:
         uses: hashicorp/setup-terraform@v3
         with:
           terraform_version: "1.17.2"
+          terraform_wrapper: false
+
+      - name: Install Kind and kubectl
+        uses: helm/kind-action@v1.15.1
+        with:
+          install_only: true
 
       - name: Check formatting
-        run: terraform fmt -check -recursive infra
+        run: terraform fmt -check -recursive infra/final
 
-      - name: Initialize configurations
+      - name: Terraform Cluster Init and Validate
         run: |
-          mkdir -p infra/state
-          terraform -chdir=infra/quickstart init -backend=false -input=false
-          terraform -chdir=infra/envs/dev init -reconfigure -input=false
-          terraform -chdir=infra/envs/staging init -backend=false -input=false
-          terraform -chdir=infra/preview init -backend=false -input=false
+          terraform -chdir=infra/final/cluster init -input=false
+          terraform -chdir=infra/final/cluster validate
 
-      - name: Validate configurations
+      - name: Terraform Cluster Plan
         run: |
-          terraform -chdir=infra/quickstart validate
-          terraform -chdir=infra/envs/dev validate
-          terraform -chdir=infra/envs/staging validate
-          terraform -chdir=infra/preview validate
+          terraform -chdir=infra/final/cluster plan \
+            -input=false -out=cluster.tfplan
 
-      - name: Terraform Plan DEV
+      - name: Terraform Cluster Apply
         run: |
-          terraform -chdir=infra/envs/dev plan \
-            -input=false \
-            -lock=false \
-            -var="env_name=dev" \
-            -var="image=nginx:1.27" \
-            -var="external_port=8083" \
-            -out=dev.tfplan
+          terraform -chdir=infra/final/cluster apply \
+            -input=false cluster.tfplan
 
-      - name: Export plan
-        run: terraform -chdir=infra/envs/dev show -no-color dev.tfplan > terraform-plan.txt
+          kubectl --context kind-final-iac get nodes
 
-      - name: Upload plan artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: terraform-plan
-          path: terraform-plan.txt
-          retention-days: 1
+      - name: Terraform Environment Init and Validate
+        run: |
+          terraform -chdir=infra/final/environment init -input=false
+          terraform -chdir=infra/final/environment validate
 
-  security:
-    name: Terraform Security Scan
-    runs-on: ubuntu-latest
+      - name: Terraform Environment Plan
+        run: |
+          terraform -chdir=infra/final/environment plan \
+            -input=false -out=environment.tfplan
 
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - name: Terraform Environment Apply
+        run: |
+          terraform -chdir=infra/final/environment apply \
+            -input=false environment.tfplan
 
-      - name: Scan Terraform with Trivy
-        uses: aquasecurity/trivy-action@v0.36.0
-        with:
-          scan-type: config
-          scan-ref: infra
-          severity: HIGH,CRITICAL
-          exit-code: "1"
+      - name: Build and load application
+        run: |
+          docker build -t myapp:${GITHUB_SHA} .
+          kind load docker-image myapp:${GITHUB_SHA} --name final-iac
+
+      - name: Create database secret
+        run: |
+          PASSWORD=$(openssl rand -hex 24)
+          echo "::add-mask::$PASSWORD"
+
+          kubectl --context kind-final-iac create secret generic final-db-secret \
+            --from-literal=password="$PASSWORD" \
+            -n final-dev
+
+      - name: Deploy ephemeral application
+        run: |
+          kubectl kustomize k8s/final | \
+            sed "s|image: devops-final:local|image: myapp:${GITHUB_SHA}|g" | \
+            kubectl --context kind-final-iac apply -f -
+
+          kubectl --context kind-final-iac rollout status deployment/postgres \
+            -n final-dev --timeout=300s
+
+          kubectl --context kind-final-iac rollout status deployment/myapp \
+            -n final-dev --timeout=300s
+
+          kubectl --context kind-final-iac get pods,svc,pvc -n final-dev
+
+      - name: Test ephemeral environment
+        run: |
+          kubectl --context kind-final-iac port-forward svc/myapp 3007:80 \
+            -n final-dev > /tmp/port-forward.log 2>&1 &
+
+          sleep 5
+
+          HEALTH=$(curl -fsS --retry 10 --retry-connrefused http://localhost:3007/health)
+          echo "Health: $HEALTH"
+          test "$HEALTH" = "OK"
+
+          READY=$(curl -fsS http://localhost:3007/ready)
+          echo "Readiness: $READY"
+          test "$READY" = "READY"
+
+          curl -fsS http://localhost:3007/items | tee /tmp/items.json
+          jq -e 'length == 4' /tmp/items.json
+
+          echo "Ephemeral environment validated"
+
+      - name: Terraform Environment Destroy
+        if: always()
+        run: |
+          if [ -f infra/final/environment/terraform.tfstate ]; then
+            terraform -chdir=infra/final/environment destroy \
+              -auto-approve -input=false
+          fi
+
+      - name: Terraform Cluster Destroy
+        if: always()
+        run: |
+          if [ -f infra/final/cluster/terraform.tfstate ]; then
+            terraform -chdir=infra/final/cluster destroy \
+              -auto-approve -input=false
+          fi
+
+      - name: Verify cleanup
+        if: always()
+        run: |
+          kind get clusters
+          if kind get clusters | grep -qx final-iac; then
+            echo "Cleanup incomplete"
+            exit 1
+          fi
+          echo "Ephemeral infrastructure successfully removed"
