@@ -1,0 +1,54 @@
+
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: final-myapp-alerts
+  namespace: monitoring
+  labels:
+    release: monitoring
+spec:
+  groups:
+    - name: final-myapp.rules
+      rules:
+        - alert: FinalHighErrorRate
+          expr: |
+            (
+              sum(rate(http_requests_total{
+                namespace="final-dev",
+                service="myapp",
+                route=~"/items|/error|/slow|/version",
+                status=~"5.."
+              }[2m]))
+              or vector(0)
+            )
+            /
+            sum(rate(http_requests_total{
+              namespace="final-dev",
+              service="myapp",
+              route=~"/items|/error|/slow|/version"
+            }[2m])) > 0.05
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "High HTTP error rate"
+            description: "HTTP 5xx error rate exceeds 5%."
+
+        - alert: FinalHighLatency
+          expr: |
+            histogram_quantile(
+              0.95,
+              sum by (le) (
+                rate(http_request_duration_seconds_bucket{
+                  namespace="final-dev",
+                  service="myapp",
+                  route=~"/items|/error|/slow|/version"
+                }[2m])
+              )
+            ) > 0.5
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: "High API latency"
+            description: "P95 latency exceeds 500 milliseconds."
