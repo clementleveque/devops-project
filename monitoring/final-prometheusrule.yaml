@@ -52,3 +52,16 @@ spec:
           annotations:
             summary: "High API latency"
             description: "P95 latency exceeds 500 milliseconds."
+
+        - alert: FinalServiceUnavailable
+          expr: |
+            kube_deployment_status_replicas_available{
+              namespace="final-dev",
+              deployment="myapp"
+            } < 1
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "API service unavailable"
+            description: "No available API replicas for more than one minute."

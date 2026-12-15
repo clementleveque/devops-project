@@ -1,64 +1,92 @@
-# Postmortem — Kubernetes Deployment Failure
 
-## 1. Summary and Impact
+# Incident Postmortem — INC-001
 
-During DevOps Lab 4, a deployment failure was deliberately introduced in the `dev` Kubernetes environment by updating the application to an invalid Docker image tag.
+## Executive summary
 
-Kubernetes attempted to deploy the new version but could not retrieve the image, resulting in an `ErrImagePull` or `ImagePullBackOff` condition.
+A controlled PostgreSQL outage was introduced to
+evaluate the application's resilience and the
+effectiveness of its observability infrastructure.
 
-The rolling update could not complete. Existing healthy replicas remained available, limiting the impact on the application.
+The incident was detected through Prometheus,
+investigated using Loki and resolved by restoring
+the PostgreSQL deployment.
 
-The incident was resolved by rolling back the Deployment to its previous working revision.
+## Impact
 
-## 2. Timeline (UTC)
+- Both API replicas became unavailable.
+- Database-dependent requests could not be processed.
+- Kubernetes readiness checks failed.
+- No persistent volume was intentionally deleted.
+- Database records remained available after recovery.
 
-*Replace the placeholders with the actual timestamps recorded during the exercise.*
+## Root cause
 
-| Time (UTC) | Event |
-|---|---|
-| [HH:MM] | Deployment updated with an invalid image tag |
-| [HH:MM] | Kubernetes reports an image pull failure |
-| [HH:MM] | Deployment failure identified using rollout status and Pod status |
-| [HH:MM] | Rollback initiated using `kubectl rollout undo` |
-| [HH:MM] | Previous application version restored and verified |
+The immediate cause was the intentional scaling
+of PostgreSQL to zero replicas.
 
-## 3. Root Cause and Contributing Factors
+The underlying architectural weakness is the
+dependency on a single PostgreSQL instance.
 
-**Root cause:** The Deployment referenced a Docker image tag that did not exist in the container registry.
+## Root cause analysis — 5 Whys
 
-**Contributing factors:**
+1. Why was the API unavailable?
+   Both API replicas failed their readiness checks.
 
-- No automated image availability check before deployment.
-- No deployment verification gate preventing an unavailable image from reaching Kubernetes.
-- Insufficient automated rollback mechanisms.
+2. Why did the readiness checks fail?
+   The application could not connect to PostgreSQL.
 
-The earlier `HighErrorRate` alert was triggered separately using the application's simulated `/error` endpoint. It demonstrated HTTP error monitoring, whereas the invalid-image deployment demonstrated Kubernetes rollout failure detection.
+3. Why was PostgreSQL unreachable?
+   Its deployment was scaled to zero replicas.
 
-## 4. What Went Well
+4. Why was there no alternative database instance?
+   PostgreSQL was deployed with a single replica.
 
-- Kubernetes preserved the previously healthy application replicas.
-- The deployment failure was visible through Kubernetes status information.
-- The rollout history allowed the previous version to be restored.
-- The rollback successfully recovered the deployment.
+5. Why was a single instance sufficient initially?
+   The infrastructure was designed for a small
+   development environment rather than production
+   high availability.
 
-## 5. What Could Be Improved
+## What went well
 
-- Detect invalid image tags before starting a deployment.
-- Automate deployment health verification.
-- Improve alerting for unavailable replicas and failed rollouts.
-- Reduce reliance on manual rollback procedures.
+- Prometheus detected service unavailability.
+- Kubernetes prevented unready pods from receiving
+  normal Service traffic.
+- Loki provided centralized investigation capabilities.
+- PostgreSQL was restored without deleting its PVC.
+- API functionality was verified after recovery.
 
-## 6. Action Items
+## What could be improved
 
-| Action | Owner | Deadline |
-|---|---|---|
-| Validate image availability before deployment | DevOps team | Before next release |
-| Add post-deployment smoke tests | Development team | Before next release |
-| Implement automated rollback on failed rollout | DevOps team | To be scheduled |
-| Add alerts for failed deployments and unavailable replicas | Monitoring team | To be scheduled |
+- Database availability remains a single point
+  of failure.
+- Recovery requires manual intervention.
+- Exact incident timestamps should be recorded.
+- HTTP metrics alone cannot measure complete outages.
 
-## 7. Conclusion
+## Corrective and preventive actions
 
-This incident demonstrated the importance of automated deployment validation, observability and rollback mechanisms.
+| Action | Owner role | Target deadline | Status |
+|---|---|---|---|
+| Add service availability alert | Observability owner | 2026-12-15 | Completed |
+| Document recovery procedures | DevOps owner | 2026-12-16 | Completed with this runbook |
+| Add automated incident timestamps | DevOps owner | 2026-12-22 | Proposed |
+| Implement external availability monitoring | Observability owner | 2026-12-22 | Proposed |
+| Evaluate PostgreSQL high availability | Infrastructure owner | 2027-01-15 | Proposed |
+| Test database backup and restore | Database owner | 2027-01-15 | Proposed |
 
-Kubernetes reduced the impact by preserving healthy replicas, but preventive CI/CD controls and stronger monitoring would help detect and resolve similar incidents more efficiently.
+## Lessons learned
+
+Multiple API replicas do not guarantee service
+availability when a shared dependency remains
+a single point of failure.
+
+Effective observability requires both request-based
+metrics and independent availability indicators.
+
+## Resolution
+
+The immediate outage was resolved by restoring
+the PostgreSQL replica.
+
+The architectural availability risk remains
+and requires further improvements.
