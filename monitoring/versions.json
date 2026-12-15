@@ -1,0 +1,17 @@
+﻿[
+    {
+        "name":  "alloy",
+        "chart":  "alloy-1.16.0",
+        "app_version":  "v1.22.0"
+    },
+    {
+        "name":  "loki",
+        "chart":  "loki-21.6.5",
+        "app_version":  "3.7.11"
+    },
+    {
+        "name":  "monitoring",
+        "chart":  "kube-prometheus-stack-94.5.0",
+        "app_version":  "v0.95.2"
+    }
+]
